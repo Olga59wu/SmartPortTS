@@ -1,80 +1,129 @@
-import axios, { AxiosInstance, AxiosRequestConfig, AxiosResponse, AxiosHeaders } from 'axios'
-// 匯入自訂的系統設定（如 API_URL、TIMEOUT、TOKEN_NAME 等）
+import axios, {
+  type AxiosError,
+  type AxiosInstance,
+  type AxiosRequestConfig,
+  AxiosHeaders,
+} from 'axios'
 import sysConfig from '@/config'
+import cookies from '@/utils/cookie'
+import { storageLocal } from '@/utils/storage'
+import { setupHttpMock } from '@/mocks/http'
+
+// 先 cookie，再 storageLocal（支援 AES/TTL），最後退到原生 localStorage('token')
+const TOKEN_KEY = 'TOKEN' // 與 store 保持一致
+let getTokenFn: () => string | null = () =>
+  cookies.get(TOKEN_KEY) ||
+  storageLocal.getItem<string>(TOKEN_KEY) || // 你的 LocalStorageProxy 會自動處理解密/過期
+  localStorage.getItem('token')              // 舊專案相容
+
+export function bindGetToken(fn: () => string | null) { getTokenFn = fn }
+
+/** 統一的 HTTP 錯誤型別 */
+export class HttpError extends Error {
+  status?: number
+  code?: string
+  payload?: unknown
+  constructor(message: string, opts?: { status?: number; code?: string; payload?: unknown }) {
+    super(message)
+    this.name = 'HttpError'
+    Object.assign(this, opts)
+  }
+}
 
 class AxiosProxy {
-  instance: AxiosInstance // Axios 實例，用於執行請求
+  instance: AxiosInstance
 
-  constructor(axiosConfig: AxiosRequestConfig) {
-    // 建立 Axios 實例，帶入自定設定或使用系統預設值
+  constructor(axiosConfig: AxiosRequestConfig = {}) {
     this.instance = axios.create({
       baseURL: axiosConfig.baseURL || sysConfig.API_URL,
       timeout: axiosConfig.timeout ?? sysConfig.TIMEOUT,
+      headers: {
+        ...(sysConfig.HEADERS ?? {}),
+        ...(axiosConfig.headers ?? {}),
+      },
     })
-    // 設定攔截器
+    // 只有在開發且開啟 mock 才啟動假 API
+    if (import.meta.env.DEV && import.meta.env.VITE_USE_MOCK === 'true') {
+      setupHttpMock(this.instance)
+    }
     this.setInterceptor()
   }
 
   private setInterceptor() {
-    // Request 攔截器：在送出請求前加入處理邏輯
+    // Request：塞共用 headers / token
     this.instance.interceptors.request.use(
       (config) => {
-        const token = '' // 你可以從 localStorage 或其他地方取得 token
-
-      if (token) {
-        if (!config.headers) {
-          config.headers = AxiosHeaders.from({})
+        const token = getTokenFn()
+        if (!config.headers) config.headers = AxiosHeaders.from({})
+        Object.assign(config.headers, sysConfig.HEADERS ?? {})
+        if (token) {
+          (config.headers as any)[sysConfig.TOKEN_NAME] = `${sysConfig.TOKEN_PREFIX}${token}`
         }
-        // 將 token 加入 header 中（例如：Authorization: Bearer token）
-        config.headers[sysConfig.TOKEN_NAME] = `${sysConfig.TOKEN_PREFIX}${token}`
-      }
-
-      return config
+        return config
       },
       (error) => Promise.reject(error)
     )
 
-    // Response 攔截器：處理回傳資料與錯誤
+    // Response：攤平 data；統一錯誤
     this.instance.interceptors.response.use(
-      (response: AxiosResponse) => response, // 回傳成功直接通過
-      (error) => {
-        // 異常處理，可加入通知、登出等邏輯
-        console.error('Request error:', error)
-        // 若有 response 回傳錯誤訊息，回傳 response；否則回傳原始錯誤
-        return Promise.reject(error?.response || error)
+      (res) => {
+        // 若後端是 { code, message, data } 想統一判斷，可改為：
+        // const d = res.data
+        // if (d && typeof d === 'object' && 'code' in d) {
+        //   if ((d as any).code !== 0) throw new HttpError((d as any).message ?? 'API Error', { payload: d })
+        //   return (d as any).data
+        // }
+        return res.data
+      },
+      (err: AxiosError) => {
+        const status = err.response?.status
+        const payload = err.response?.data
+        const code = err.code
+        const message =
+          (payload as any)?.message || err.message || `HTTP Error${status ? ` (${status})` : ''}`
+        return Promise.reject(new HttpError(message, { status, code, payload }))
       }
     )
   }
 }
 
+/** 需要不同 baseURL/timeout 時可另外建立實例；多數情況用預設單例即可 */
 export function createRequest(config: AxiosRequestConfig = {}) {
-  // 透過 AxiosProxy 建立新的 axios 實例
-  const { instance } = new AxiosProxy(config)
+  const proxy = new AxiosProxy(config)
+  const instance = proxy.instance
 
-  // 常用的 HTTP 方法封裝：回傳資料為 .data
-  function get<T = any>(url: string, params = {}, config: AxiosRequestConfig = {}) {
-    return instance.get<T>(url, { params, ...config }).then(res => res.data)
+  function get<T = unknown, Q extends Record<string, unknown> | void = void>(
+    url: string, params?: Q, cfg: AxiosRequestConfig = {}
+  ) {
+    return instance.get<T>(url, { ...cfg, params }).then(res => res as T)
   }
 
-  function post<T = any>(url: string, data = {}, config: AxiosRequestConfig = {}) {
-    return instance.post<T>(url, data, config).then(res => res.data)
+  function del<T = unknown, Q extends Record<string, unknown> | void = void>(
+    url: string, params?: Q, cfg: AxiosRequestConfig = {}
+  ) {
+    return instance.delete<T>(url, { ...cfg, params }).then(res => res as T)
   }
 
-  function put<T = any>(url: string, data = {}, config: AxiosRequestConfig = {}) {
-    return instance.put<T>(url, data, config).then(res => res.data)
+  function post<T = unknown, D = unknown>(
+    url: string, data?: D, cfg: AxiosRequestConfig = {}
+  ) {
+    return instance.post<T>(url, data, cfg).then(res => res as T)
   }
 
-  function patch<T = any>(url: string, data = {}, config: AxiosRequestConfig = {}) {
-    return instance.patch<T>(url, data, config).then(res => res.data)
+  function put<T = unknown, D = unknown>(
+    url: string, data?: D, cfg: AxiosRequestConfig = {}
+  ) {
+    return instance.put<T>(url, data, cfg).then(res => res as T)
   }
 
-  function del<T = any>(url: string, data = {}, config: AxiosRequestConfig = {}) {
-    return instance.delete<T>(url, { data, ...config }).then(res => res.data)
+  function patch<T = unknown, D = unknown>(
+    url: string, data?: D, cfg: AxiosRequestConfig = {}
+  ) {
+    return instance.patch<T>(url, data, cfg).then(res => res as T)
   }
 
-  // 將封裝後的 API 方法作為物件回傳
   return { get, post, put, patch, delete: del }
 }
 
-// 預設導出單一實例
+/** 預設單例 */
 export const request = createRequest()

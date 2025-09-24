@@ -72,7 +72,7 @@ const DEFAULT_CONFIG: AppConfig = {
   TOKEN_PREFIX: 'Bearer ',
 
   // 追加其他頭
-  HEADERS: {},
+  HEADERS: { 'Content-Type': 'application/json' } as Record<string, string>,
 
   // 是否開啟快取
   REQUEST_CACHE: false,
